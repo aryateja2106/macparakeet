@@ -225,6 +225,7 @@ struct DictationOverlayView: View {
     /// rendered `Text`. Lets the readout card hug short content instead of
     /// stranding the first words at the bottom of a fixed three-line box.
     @State private var liveTranscriptContentHeight: CGFloat = 0
+    @FocusState private var transcriptReviewFocused: Bool
 
     /// Align tooltip above the hovered button: leading for cancel, trailing for stop.
     private var tooltipAlignment: Alignment {
@@ -284,6 +285,10 @@ struct DictationOverlayView: View {
     @ViewBuilder
     private var overlayContent: some View {
         switch viewModel.state {
+        case .reviewing:
+            transcriptReviewActions
+                .transition(.move(edge: .bottom).combined(with: .opacity).animation(.easeInOut(duration: 0.18)))
+
         case .error(let message):
             errorCard(message: message)
 
@@ -382,6 +387,9 @@ struct DictationOverlayView: View {
                 formattingContent
                     .transition(.opacity.animation(.easeInOut(duration: 0.25)))
 
+            case .reviewing:
+                EmptyView()
+
             case .success:
                 successContent
                     .transition(.scale(scale: 0.8).combined(with: .opacity).animation(.spring(response: 0.35, dampingFraction: 0.7)))
@@ -476,7 +484,9 @@ struct DictationOverlayView: View {
 
     @ViewBuilder
     private var liveTranscriptPreviewPanel: some View {
-        if let liveTranscriptPreview {
+        if case .reviewing = viewModel.state {
+            transcriptReviewEditorPanel
+        } else if let liveTranscriptPreview {
             let metrics = previewMetrics
             // Content-hugging, bottom-anchored rolling readout. A short
             // transcript shows in a snug card (height == its own text) so the
@@ -593,6 +603,77 @@ struct DictationOverlayView: View {
         guard rawTail.first?.isWhitespace != true else { return rawTail }
         guard let firstWhitespace = rawTail.firstIndex(where: \.isWhitespace) else { return rawTail }
         return rawTail[firstWhitespace...]
+    }
+
+    private var transcriptReviewEditorPanel: some View {
+        TextEditor(text: $viewModel.editableTranscript)
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.94))
+            .scrollContentBackground(.hidden)
+            .padding(10)
+            .frame(width: 312, height: 116)
+            .focused($transcriptReviewFocused)
+            .onAppear { transcriptReviewFocused = true }
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(DesignSystem.Colors.pillBackground.opacity(0.86))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(DesignSystem.Colors.pillBorder.opacity(0.42), lineWidth: 0.5)
+                    )
+                    .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
+            )
+            .padding(.bottom, 2)
+    }
+
+    private var transcriptReviewActions: some View {
+        HStack(spacing: 12) {
+            Button(action: { viewModel.onDismiss?() }) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .frame(width: 22, height: 22)
+                    .background(Circle().fill(Color.white.opacity(0.2)))
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("Cancel")
+
+            Text(viewModel.formattedElapsed)
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.6))
+                .frame(width: 36)
+
+            Image(systemName: "pencil")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.5))
+                .frame(width: 64)
+
+            Button(action: { viewModel.onPasteReviewedTranscript?() }) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 22, height: 22)
+                    .background(
+                        Circle().fill(DesignSystem.Colors.recordingRed)
+                    )
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.return, modifiers: .command)
+            .accessibilityLabel("Paste")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
+        .background(
+            Capsule()
+                .fill(DesignSystem.Colors.pillBackground)
+                .overlay(
+                    Capsule()
+                        .strokeBorder(DesignSystem.Colors.pillBorder, lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.3), radius: 8, y: 4)
+        )
+        .padding(.bottom, 2)
     }
 
     private var recordingContent: some View {

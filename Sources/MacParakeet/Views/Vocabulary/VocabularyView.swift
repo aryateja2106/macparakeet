@@ -351,9 +351,19 @@ struct VocabularyView: View {
             subtitle: "Text processing is off.",
             icon: "waveform.badge.exclamationmark"
         ) {
-            Text("Switch to Clean mode when you want post-processing before paste/export.")
-                .font(DesignSystem.Typography.bodySmall)
-                .foregroundStyle(.secondary)
+            HStack(spacing: DesignSystem.Spacing.md) {
+                Text("Switch to Clean mode when you want post-processing before paste/export.")
+                    .font(DesignSystem.Typography.bodySmall)
+                    .foregroundStyle(.secondary)
+
+                Spacer(minLength: DesignSystem.Spacing.md)
+
+                Button("Manage words") {
+                    customWordsViewModel.loadWords()
+                    showCustomWords = true
+                }
+                .parakeetAction(.secondary)
+            }
         }
     }
 

@@ -141,6 +141,7 @@ final class DictationFlowCoordinator {
     private let clipboardService: ClipboardServiceProtocol
     private let entitlementsService: EntitlementsService
     private let dictationRepo: DictationRepository
+    private let customWordRepo: (any CustomWordRepositoryProtocol)?
     private let settingsViewModel: SettingsViewModel
     private let sttRuntime: any DictationSTTReadinessChecking
     private let runtimePreferences: AppRuntimePreferencesProtocol
@@ -208,6 +209,7 @@ final class DictationFlowCoordinator {
         clipboardService: ClipboardServiceProtocol,
         entitlementsService: EntitlementsService,
         dictationRepo: DictationRepository,
+        customWordRepo: (any CustomWordRepositoryProtocol)? = nil,
         settingsViewModel: SettingsViewModel,
         sttRuntime: any DictationSTTReadinessChecking,
         runtimePreferences: AppRuntimePreferencesProtocol,
@@ -229,6 +231,7 @@ final class DictationFlowCoordinator {
         self.clipboardService = clipboardService
         self.entitlementsService = entitlementsService
         self.dictationRepo = dictationRepo
+        self.customWordRepo = customWordRepo
         self.settingsViewModel = settingsViewModel
         self.sttRuntime = sttRuntime
         self.runtimePreferences = runtimePreferences
@@ -372,7 +375,7 @@ final class DictationFlowCoordinator {
             switch outcome {
             case .error, .noSpeech, .pasteFailedCopied:
                 sendEvent(.dismissRequested)
-            case .success:
+            case .success, .pasting:
                 break
             }
         default:
@@ -430,6 +433,7 @@ final class DictationFlowCoordinator {
             vm.onStop = { [weak self] in self?.stopDictation() }
             vm.onUndo = { [weak self] in self?.sendEvent(.undoRequested) }
             vm.onDismiss = { [weak self] in self?.sendEvent(.dismissRequested) }
+            vm.onPasteReviewedTranscript = { [weak self] in self?.sendEvent(.pasteReviewRequested) }
             vm.state = .ready
             overlayViewModel = vm
 
@@ -459,6 +463,7 @@ final class DictationFlowCoordinator {
                 vm.onStop = { [weak self] in self?.stopDictation() }
                 vm.onUndo = { [weak self] in self?.sendEvent(.undoRequested) }
                 vm.onDismiss = { [weak self] in self?.sendEvent(.dismissRequested) }
+                vm.onPasteReviewedTranscript = { [weak self] in self?.sendEvent(.pasteReviewRequested) }
                 overlayViewModel = vm
 
                 let controller = overlayControllerFactory(vm)
@@ -482,6 +487,11 @@ final class DictationFlowCoordinator {
             overlayViewModel?.liveTranscript = ""
             overlayViewModel?.state = .processing
             armProcessingLoadCaption()
+
+        case .showTranscriptReview:
+            dismissCaption(outcome: .success)
+            overlayViewModel?.editableTranscript = currentDictation?.displayText ?? ""
+            overlayViewModel?.state = .reviewing
 
         case .showBusyProcessingHint:
             overlayViewModel?.showBusyProcessingHint()
@@ -585,6 +595,7 @@ final class DictationFlowCoordinator {
 
         case .pasteTranscript:
             let gen = stateMachine.generation
+            applyReviewedTranscriptIfNeeded()
             guard let dictation = currentDictation else {
                 dismissCaption(outcome: .failure)
                 sendEvent(.pasteFailed(generation: gen, message: "No transcription available."))
@@ -1139,6 +1150,92 @@ final class DictationFlowCoordinator {
         pendingPostPasteAction = result.postPasteAction
     }
 
+    private func applyReviewedTranscriptIfNeeded() {
+        guard var dictation = currentDictation,
+              let reviewedTranscript = overlayViewModel?.editableTranscript,
+              reviewedTranscript != dictation.displayText else { return }
+
+        let originalTranscript = dictation.displayText
+        learnReviewedCorrectionIfNeeded(originalTranscript: originalTranscript, reviewedTranscript: reviewedTranscript)
+
+        if dictation.displayRawTranscript || dictation.cleanTranscript == nil {
+            dictation.rawTranscript = reviewedTranscript
+        } else {
+            dictation.cleanTranscript = reviewedTranscript
+        }
+        dictation.wordCount = Observability.wordCount(reviewedTranscript)
+        dictation.updatedAt = Date()
+        currentDictation = dictation
+
+        do {
+            try dictationRepo.save(dictation)
+        } catch {
+            dictationLog.error("Failed to save reviewed dictation transcript error=\(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func learnReviewedCorrectionIfNeeded(originalTranscript: String, reviewedTranscript: String) {
+        guard let customWordRepo,
+              let correction = Self.inferredLearnedCorrection(
+                originalTranscript: originalTranscript,
+                reviewedTranscript: reviewedTranscript
+              ) else { return }
+
+        do {
+            var word = try customWordRepo.fetchAll().first {
+                $0.word.localizedCaseInsensitiveCompare(correction.word) == .orderedSame
+            } ?? CustomWord(word: correction.word, replacement: correction.replacement, source: .learned)
+            word.replacement = correction.replacement
+            word.isEnabled = true
+            word.updatedAt = Date()
+            try customWordRepo.save(word)
+            settingsViewModel.refreshStats()
+        } catch {
+            dictationLog.error("Failed to save learned dictation correction error=\(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private static func inferredLearnedCorrection(
+        originalTranscript: String,
+        reviewedTranscript: String
+    ) -> (word: String, replacement: String)? {
+        let originalWords = correctionWords(in: originalTranscript)
+        let reviewedWords = correctionWords(in: reviewedTranscript)
+        guard !originalWords.isEmpty, !reviewedWords.isEmpty, originalWords != reviewedWords else { return nil }
+
+        var prefixCount = 0
+        while prefixCount < min(originalWords.count, reviewedWords.count),
+              originalWords[prefixCount] == reviewedWords[prefixCount] {
+            prefixCount += 1
+        }
+
+        var suffixCount = 0
+        while suffixCount < originalWords.count - prefixCount,
+              suffixCount < reviewedWords.count - prefixCount,
+              originalWords[originalWords.count - 1 - suffixCount] == reviewedWords[reviewedWords.count - 1 - suffixCount] {
+            suffixCount += 1
+        }
+
+        let originalSlice = originalWords[prefixCount..<(originalWords.count - suffixCount)]
+        let reviewedSlice = reviewedWords[prefixCount..<(reviewedWords.count - suffixCount)]
+        guard !originalSlice.isEmpty, !reviewedSlice.isEmpty else { return nil }
+        // ponytail: learn one short contiguous correction; richer multi-edit review can stay manual.
+        guard originalSlice.count <= 6, reviewedSlice.count <= 6 else { return nil }
+
+        let word = originalSlice.joined(separator: " ")
+        let replacement = reviewedSlice.joined(separator: " ")
+        guard word != replacement else { return nil }
+        return (word, replacement)
+    }
+
+    private static func correctionWords(in text: String) -> [String] {
+        let trimCharacters = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        return text.split(whereSeparator: \.isWhitespace).compactMap { part in
+            let word = String(part).trimmingCharacters(in: trimCharacters)
+            return word.isEmpty ? nil : word
+        }
+    }
+
     private func handleTranscriptionFailure(_ error: Error, generation: Int, phase: String) {
         guard !Task.isCancelled else { return }
         if isNoSpeechError(error) {
@@ -1218,6 +1315,7 @@ final class DictationFlowCoordinator {
         case .finishing(let outcome):
             switch outcome {
             case .success: return "finishing.success"
+            case .pasting: return "finishing.pasting"
             case .pasteFailedCopied: return "finishing.pasteFailed"
             case .noSpeech: return "finishing.noSpeech"
             case .error: return "finishing.error"

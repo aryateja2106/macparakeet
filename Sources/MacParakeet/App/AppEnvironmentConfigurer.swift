@@ -269,6 +269,7 @@ final class AppEnvironmentConfigurer {
             clipboardService: env.clipboardService,
             entitlementsService: env.entitlementsService,
             dictationRepo: env.dictationRepo,
+            customWordRepo: env.customWordRepo,
             settingsViewModel: settingsViewModel,
             sttRuntime: env.sttRuntime,
             runtimePreferences: env.runtimePreferences,

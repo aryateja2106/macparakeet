@@ -197,6 +197,42 @@ final class DictationFlowCoordinatorTests: XCTestCase {
         )
     }
 
+    func testReviewedTranscriptIsPastedSavedAndLearned() async throws {
+        let harness = try await makeRecordingHarness()
+        await harness.stt.configure(result: STTResult(text: "I use cloud code every day", words: []))
+
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.stopDictation()
+        let reviewShown = await waitUntil {
+            if case .reviewing = harness.overlay.viewModel?.state { return true }
+            return false
+        }
+        XCTAssertTrue(reviewShown)
+
+        XCTAssertEqual(harness.overlay.viewModel?.editableTranscript, "I use cloud code every day")
+        harness.overlay.viewModel?.editableTranscript = "I use Claude Code every day"
+        harness.overlay.viewModel?.onPasteReviewedTranscript?()
+
+        let pasted = await waitUntilAsync {
+            let snapshot = await harness.clipboard.snapshot()
+            return snapshot.lastPastedText == "I use Claude Code every day "
+        }
+        XCTAssertTrue(pasted)
+
+        let saved = try XCTUnwrap(try harness.repo.fetchAll(limit: nil).first)
+        XCTAssertEqual(saved.rawTranscript, "I use Claude Code every day")
+        XCTAssertEqual(saved.wordCount, 6)
+
+        let learned = try XCTUnwrap(try harness.customWordRepo.fetchAll().first)
+        XCTAssertEqual(learned.word, "cloud code")
+        XCTAssertEqual(learned.replacement, "Claude Code")
+        XCTAssertEqual(learned.source, .learned)
+        XCTAssertTrue(learned.isEnabled)
+    }
+
     private func makeMicPermissionHarness(
         microphonePermission: PermissionStatus,
         requestMicResult: Bool
@@ -255,6 +291,7 @@ final class DictationFlowCoordinatorTests: XCTestCase {
         let audio = MockAudioProcessor()
         let stt = MockSTTClient()
         let repo = DictationRepository(dbQueue: dbManager.dbQueue)
+        let customWordRepo = CustomWordRepository(dbQueue: dbManager.dbQueue)
         let service = DictationService(
             audioProcessor: audio,
             sttTranscriber: stt,
@@ -273,22 +310,35 @@ final class DictationFlowCoordinatorTests: XCTestCase {
             api: StubLicenseAPI()
         )
 
+        let clipboard = MockClipboardService()
+        let overlay = OverlayCapture()
         let coordinator = DictationFlowCoordinator(
             dictationService: service,
-            clipboardService: MockClipboardService(),
+            clipboardService: clipboard,
             entitlementsService: entitlements,
             dictationRepo: repo,
+            customWordRepo: customWordRepo,
             settingsViewModel: settings,
             sttRuntime: AlwaysReadySTTReadinessChecker(),
             runtimePreferences: preferences,
             permissionService: MockPermissionService(),
-            overlayControllerFactory: { MicPermissionSpyDictationOverlayController(viewModel: $0) },
+            overlayControllerFactory: {
+                overlay.viewModel = $0
+                return MicPermissionSpyDictationOverlayController(viewModel: $0)
+            },
             onMenuBarIconUpdate: { _ in },
             onHistoryReload: {},
             onPresentEntitlementsAlert: { _ in }
         )
 
-        return RecordingHarness(coordinator: coordinator)
+        return RecordingHarness(
+            coordinator: coordinator,
+            stt: stt,
+            clipboard: clipboard,
+            repo: repo,
+            customWordRepo: customWordRepo,
+            overlay: overlay
+        )
     }
 
     private func makeTestDefaults(prefix: String) -> UserDefaults {
@@ -313,6 +363,18 @@ final class DictationFlowCoordinatorTests: XCTestCase {
         return condition()
     }
 
+    private func waitUntilAsync(
+        timeoutMs: UInt64 = 1200,
+        condition: @escaping () async -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
+        while Date() < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return await condition()
+    }
+
     private func isFlowRecording(_ state: DictationFlowState) -> Bool {
         if case .recording = state { return true }
         return false
@@ -326,7 +388,17 @@ final class DictationFlowCoordinatorTests: XCTestCase {
 
     private struct RecordingHarness {
         let coordinator: DictationFlowCoordinator
+        let stt: MockSTTClient
+        let clipboard: MockClipboardService
+        let repo: DictationRepository
+        let customWordRepo: CustomWordRepository
+        let overlay: OverlayCapture
     }
+}
+
+@MainActor
+private final class OverlayCapture {
+    var viewModel: DictationOverlayViewModel?
 }
 
 private struct AlwaysReadySTTReadinessChecker: DictationSTTReadinessChecking {

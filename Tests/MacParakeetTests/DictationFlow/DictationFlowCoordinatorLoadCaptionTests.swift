@@ -166,19 +166,20 @@ final class DictationFlowCoordinatorLoadCaptionTests: XCTestCase {
         XCTAssertTrue(harness.telemetry.snapshot().containsCaptionDuration(outcome: "no_speech"))
     }
 
-    func testPasteFailureDismissesCaptionWithFailureOutcome() async throws {
+    func testPasteFailureAfterReviewDoesNotRewriteLoadCaptionOutcome() async throws {
         let harness = try makeHarness(isReady: false, transcribeDelayMs: 90)
         await harness.clipboard.setPasteError(ClipboardServiceError.eventSourceUnavailable)
 
         try await harness.startAndStop()
         let shown = await waitUntil { self.isPreparingCaption(harness.coordinator.processingLoadCaptionForTesting) }
         XCTAssertTrue(shown)
-        let recordedFailure = await waitUntil {
-            harness.telemetry.snapshot().containsCaptionDuration(outcome: "failure")
+        await harness.pasteReviewedTranscript()
+        let recordedSuccess = await waitUntil {
+            harness.telemetry.snapshot().containsCaptionDuration(outcome: "success")
         }
 
-        XCTAssertTrue(recordedFailure)
-        XCTAssertFalse(harness.telemetry.snapshot().containsCaptionDuration(outcome: "success"))
+        XCTAssertTrue(recordedSuccess)
+        XCTAssertFalse(harness.telemetry.snapshot().containsCaptionDuration(outcome: "failure"))
     }
 
     func testCancelDuringVisibleCaptionClearsCaption() async throws {
@@ -206,6 +207,7 @@ final class DictationFlowCoordinatorLoadCaptionTests: XCTestCase {
         XCTAssertTrue(firstShown)
         let firstCleared = await waitUntil { harness.coordinator.processingLoadCaptionForTesting == nil }
         XCTAssertTrue(firstCleared)
+        await harness.pasteReviewedTranscript()
         let returnedToIdle = await waitUntil(timeoutMs: 2500) { harness.coordinator.overlayStateForTesting == nil }
         XCTAssertTrue(returnedToIdle)
 
@@ -227,6 +229,7 @@ final class DictationFlowCoordinatorLoadCaptionTests: XCTestCase {
         )
 
         try await harness.startAndStop()
+        await harness.pasteReviewedTranscript()
         let pasted = await waitUntilAsync {
             await harness.clipboard.snapshot().lastPastedText != nil
         }
@@ -249,6 +252,7 @@ final class DictationFlowCoordinatorLoadCaptionTests: XCTestCase {
         )
 
         try await harness.startAndStop()
+        await harness.pasteReviewedTranscript()
         let pasted = await waitUntilAsync {
             await harness.clipboard.snapshot().lastPastedText != nil
         }
@@ -271,15 +275,13 @@ final class DictationFlowCoordinatorLoadCaptionTests: XCTestCase {
         )
 
         // The paste uses the insertion style captured when the transcript was
-        // produced. With the success checkmark removed, paste is immediate, so a
-        // later preference change can no longer race ahead of it — the captured
-        // (inline) style is applied. (When the finalize queue lands, the deferred
-        // paste will snapshot the style into the job, re-establishing this
-        // guarantee against a mid-flight preference change.)
+        // produced. The review step can delay the user's paste action, but the
+        // captured inline style still owns the final spacing.
         harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
         let started = await waitUntil { harness.coordinator.overlayStateForTesting?.isRecordingForTest == true }
         XCTAssertTrue(started)
         harness.coordinator.stopDictation()
+        await harness.pasteReviewedTranscript()
 
         let pasted = await waitUntilAsync {
             await harness.clipboard.snapshot().lastPastedText != nil
@@ -300,6 +302,7 @@ final class DictationFlowCoordinatorLoadCaptionTests: XCTestCase {
         )
 
         try await harness.startAndStop()
+        await harness.pasteReviewedTranscript()
         let dismissed = await waitUntil(timeoutMs: 2_500) {
             harness.coordinator.overlayStateForTesting == nil
         }
@@ -368,6 +371,7 @@ final class DictationFlowCoordinatorLoadCaptionTests: XCTestCase {
         )
 
         let clipboard = MockClipboardService()
+        let overlay = LoadCaptionOverlayCapture()
         let coordinator = DictationFlowCoordinator(
             dictationService: service,
             clipboardService: clipboard,
@@ -378,7 +382,10 @@ final class DictationFlowCoordinatorLoadCaptionTests: XCTestCase {
             runtimePreferences: preferences,
             captionTiming: timing ?? self.timing,
             activeSpeechEngine: { engine },
-            overlayControllerFactory: { SpyDictationOverlayController(viewModel: $0) },
+            overlayControllerFactory: {
+                overlay.viewModel = $0
+                return SpyDictationOverlayController(viewModel: $0)
+            },
             onMenuBarIconUpdate: { _ in },
             onHistoryReload: {},
             onPresentEntitlementsAlert: { _ in }
@@ -389,6 +396,7 @@ final class DictationFlowCoordinatorLoadCaptionTests: XCTestCase {
             stt: stt,
             telemetry: telemetry,
             clipboard: clipboard,
+            overlay: overlay,
             preferencesDefaults: preferencesDefaults
         )
     }
@@ -426,6 +434,7 @@ final class DictationFlowCoordinatorLoadCaptionTests: XCTestCase {
         let stt: DelayedSTTClient
         let telemetry: LoadCaptionTelemetrySpy
         let clipboard: MockClipboardService
+        let overlay: LoadCaptionOverlayCapture
         let preferencesDefaults: UserDefaults
 
         @MainActor
@@ -434,6 +443,16 @@ final class DictationFlowCoordinatorLoadCaptionTests: XCTestCase {
             let started = await waitUntil { coordinator.overlayStateForTesting?.isRecordingForTest == true }
             XCTAssertTrue(started)
             coordinator.stopDictation()
+        }
+
+        @MainActor
+        func pasteReviewedTranscript() async {
+            let reviewing = await waitUntil {
+                if case .reviewing = overlay.viewModel?.state { return true }
+                return false
+            }
+            XCTAssertTrue(reviewing)
+            overlay.viewModel?.onPasteReviewedTranscript?()
         }
 
         @MainActor
@@ -449,6 +468,11 @@ final class DictationFlowCoordinatorLoadCaptionTests: XCTestCase {
             return condition()
         }
     }
+}
+
+@MainActor
+private final class LoadCaptionOverlayCapture {
+    var viewModel: DictationOverlayViewModel?
 }
 
 @MainActor

@@ -566,9 +566,20 @@ final class DictationFlowStateMachineTests: XCTestCase {
 
         let effects = m.handle(.transcriptionCompleted(generation: gen))
         XCTAssertEqual(m.state, .finishing(outcome: .success))
-        // No success checkmark — the pasted text is the confirmation.
+        XCTAssertTrue(effects.contains(.showTranscriptReview))
         XCTAssertFalse(effects.contains(.showSuccess))
         XCTAssertTrue(effects.contains(.updateMenuBar(.idle)))
+        XCTAssertFalse(effects.contains(.resignKeyWindow))
+        XCTAssertFalse(effects.contains(.pasteTranscript))
+    }
+
+    func testReviewPasteRequestedDispatchesPaste() {
+        var m = machineInProcessing()
+        let gen = m.generation
+        _ = m.handle(.transcriptionCompleted(generation: gen))
+
+        let effects = m.handle(.pasteReviewRequested)
+        XCTAssertEqual(m.state, .finishing(outcome: .pasting))
         XCTAssertTrue(effects.contains(.resignKeyWindow))
         XCTAssertTrue(effects.contains(.pasteTranscript))
     }
@@ -706,10 +717,10 @@ final class DictationFlowStateMachineTests: XCTestCase {
         var m = machineInProcessing()
         let gen = m.generation
         _ = m.handle(.transcriptionCompleted(generation: gen))
+        _ = m.handle(.pasteReviewRequested)
 
         let effects = m.handle(.pasteSucceeded(generation: gen))
-        // No checkmark dwell — paste lands and we return to idle + re-arm the
-        // hotkey immediately so the next dictation can start right after.
+        // Paste lands and we return to idle + re-arm the hotkey immediately.
         XCTAssertEqual(m.state, .idle)
         XCTAssertTrue(effects.contains(.hideOverlay))
         XCTAssertTrue(effects.contains(.reloadHistory))
@@ -722,6 +733,7 @@ final class DictationFlowStateMachineTests: XCTestCase {
         var m = machineInProcessing()
         let gen = m.generation
         _ = m.handle(.transcriptionCompleted(generation: gen))
+        _ = m.handle(.pasteReviewRequested)
 
         let effects = m.handle(.pasteFailed(generation: gen, message: "Copied to clipboard. Press Cmd+V."))
         XCTAssertEqual(m.state, .finishing(outcome: .pasteFailedCopied("Copied to clipboard. Press Cmd+V.")))
@@ -842,34 +854,32 @@ final class DictationFlowStateMachineTests: XCTestCase {
         XCTAssertTrue(effects.contains(.cancelActionTask))
     }
 
-    func testFinishingSuccessStartRequested() {
+    func testFinishingSuccessStartRequestedPastesReview() {
         var m = machineInProcessing()
         let gen = m.generation
         _ = m.handle(.transcriptionCompleted(generation: gen))
         XCTAssertEqual(m.state, .finishing(outcome: .success))
-        let oldGen = m.generation
 
-        // Hotkey during success display → cancel stale paste, start new session
         let effects = m.handle(.startRequested(mode: .holdToTalk))
-        XCTAssertEqual(m.state, .checkingEntitlements(mode: .holdToTalk))
-        XCTAssertEqual(m.generation, oldGen + 1)
-        XCTAssertTrue(effects.contains(.cancelAllTimers))
-        XCTAssertTrue(effects.contains(.hideOverlay))
-        XCTAssertTrue(effects.contains(.checkEntitlements))
-        XCTAssertTrue(effects.contains(.reloadHistory))
-        XCTAssertTrue(effects.contains(.cancelActionTask))
+        XCTAssertEqual(m.state, .finishing(outcome: .pasting))
+        XCTAssertTrue(effects.contains(.resignKeyWindow))
+        XCTAssertTrue(effects.contains(.pasteTranscript))
+        XCTAssertFalse(effects.contains(.hideOverlay))
+        XCTAssertFalse(effects.contains(.reloadHistory))
     }
 
-    func testFinishingSuccessReadyPillRequested() {
+    func testFinishingSuccessReadyPillRequestedPastesReview() {
         var m = machineInProcessing()
         let gen = m.generation
         _ = m.handle(.transcriptionCompleted(generation: gen))
         XCTAssertEqual(m.state, .finishing(outcome: .success))
 
         let effects = m.handle(.readyPillRequested)
-        XCTAssertEqual(m.state, .ready)
-        XCTAssertTrue(effects.contains(.showReadyPill))
-        XCTAssertTrue(effects.contains(.cancelActionTask))
+        XCTAssertEqual(m.state, .finishing(outcome: .pasting))
+        XCTAssertTrue(effects.contains(.resignKeyWindow))
+        XCTAssertTrue(effects.contains(.pasteTranscript))
+        XCTAssertFalse(effects.contains(.showReadyPill))
+        XCTAssertFalse(effects.contains(.cancelActionTask))
     }
 
     func testFinishingErrorStartRequested() {
@@ -888,8 +898,9 @@ final class DictationFlowStateMachineTests: XCTestCase {
         var m = machineInProcessing()
         let gen = m.generation
         _ = m.handle(.transcriptionCompleted(generation: gen))
+        _ = m.handle(.pasteReviewRequested)
 
-        // Rapid restart from success — paste is in flight
+        // Rapid restart from success while paste is in flight
         _ = m.handle(.startRequested(mode: .persistent))
         XCTAssertEqual(m.state, .checkingEntitlements(mode: .persistent))
 
@@ -924,11 +935,12 @@ final class DictationFlowStateMachineTests: XCTestCase {
         _ = m.handle(.stopRequested)
         XCTAssertEqual(m.state, .processing)
 
-        // → finishing
+        // → transcript review
         _ = m.handle(.transcriptionCompleted(generation: gen))
         XCTAssertEqual(m.state, .finishing(outcome: .success))
 
-        // → paste succeeded returns straight to idle (no checkmark dwell)
+        // → paste → idle
+        _ = m.handle(.pasteReviewRequested)
         let effects = m.handle(.pasteSucceeded(generation: gen))
         XCTAssertEqual(m.state, .idle)
         XCTAssertTrue(effects.contains(.reloadHistory))

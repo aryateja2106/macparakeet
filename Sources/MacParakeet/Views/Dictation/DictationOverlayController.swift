@@ -81,8 +81,8 @@ final class DictationOverlayController: DictationOverlayControlling {
         let hosting = NSHostingView(rootView: view)
 
         // Start with generous size — SwiftUI content sizes itself, panel background is clear
-        let panelWidth: CGFloat = 300
-        let panelHeight: CGFloat = 160
+        let panelWidth: CGFloat = 360
+        let panelHeight: CGFloat = 260
         hosting.frame = NSRect(x: 0, y: 0, width: panelWidth, height: panelHeight)
 
         let panel = ClickablePanel(
@@ -199,6 +199,8 @@ final class DictationOverlayViewModel {
         /// formatter before the checkmark lands. Only entered when the
         /// formatter is enabled and actually about to run.
         case formatting
+        /// Final transcript review before paste.
+        case reviewing
         case success
         case noSpeech
         case error(String)
@@ -226,6 +228,7 @@ final class DictationOverlayViewModel {
     var busyProcessingMessage: String?
     var processingLoadCaption: ProcessingLoadCaption?
     var liveTranscript: String = ""
+    var editableTranscript: String = ""
     var previewTextSize: DictationPreviewTextSize = .medium
     var commandPromptText: String = "Speak your command..."
     var commandSelectedText: String = ""
@@ -234,6 +237,7 @@ final class DictationOverlayViewModel {
     var onStop: (() -> Void)?
     var onUndo: (() -> Void)?
     var onDismiss: (() -> Void)?
+    var onPasteReviewedTranscript: (() -> Void)?
 
     /// Cancel countdown value (separate from state enum to avoid view reconstruction jank).
     var cancelTimeRemaining: Double = 5.0
@@ -319,6 +323,7 @@ final class DictationOverlayViewModel {
             return sessionKind == .command ? "commandProcessing\(messageSuffix)" : "processing\(messageSuffix)"
         case .formatting:
             return sessionKind == .command ? "commandFormatting" : "formatting"
+        case .reviewing: return "reviewing"
         case .success: return "success"
         case .noSpeech:
             return sessionKind == .command ? "commandNoSpeech" : "noSpeech"

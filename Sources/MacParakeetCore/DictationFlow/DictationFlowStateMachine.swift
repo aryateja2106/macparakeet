@@ -31,8 +31,10 @@ public enum DictationFlowState: Equatable, Sendable {
 // MARK: - Finish Outcome
 
 public enum DictationFlowFinishOutcome: Equatable, Sendable {
-    /// Transcription succeeded, paste dispatched, awaiting paste result.
+    /// Transcription succeeded; waiting for review confirmation.
     case success
+    /// Paste has been dispatched; awaiting paste result.
+    case pasting
     /// Paste failed after successful transcription — text copied to clipboard.
     case pasteFailedCopied(String)
     /// No speech detected.
@@ -69,6 +71,7 @@ public enum DictationFlowEvent: Equatable, Sendable {
     case transcriptionCompleted(generation: Int)
     case transcriptionFailedNoSpeech(generation: Int)
     case transcriptionFailed(generation: Int, message: String)
+    case pasteReviewRequested
     case pasteSucceeded(generation: Int)
     case pasteFailed(generation: Int, message: String)
 
@@ -94,6 +97,7 @@ public enum DictationFlowEffect: Equatable, Sendable {
     case rescheduleReadyDismissTimer
     case showRecordingOverlay(mode: FnKeyStateMachine.RecordingMode)
     case showProcessingState
+    case showTranscriptReview
     case showBusyProcessingHint
     case showCancelCountdown
     case showSuccess
@@ -383,12 +387,9 @@ public struct DictationFlowStateMachine: Sendable, Equatable {
 
         case (.processing, .transcriptionCompleted(let gen)):
             guard gen == generation else { return [] }
-            // No success checkmark — the pasted text is the confirmation. Keep
-            // the processing pill up through the paste, then drop straight to
-            // idle on pasteSucceeded (below) so the next dictation can start the
-            // instant the text lands.
+            // Let the user correct the final transcript before paste.
             state = .finishing(outcome: .success)
-            return [.updateMenuBar(.idle), .resignKeyWindow, .pasteTranscript]
+            return [.updateMenuBar(.idle), .showTranscriptReview]
 
         case (.processing, .transcriptionFailedNoSpeech(let gen)):
             guard gen == generation else { return [] }
@@ -463,7 +464,14 @@ public struct DictationFlowStateMachine: Sendable, Equatable {
 
         // MARK: Finishing
 
-        case (.finishing(.success), .pasteSucceeded(let gen)):
+        case (.finishing(.success), .pasteReviewRequested),
+             (.finishing(.success), .stopRequested),
+             (.finishing(.success), .startRequested),
+             (.finishing(.success), .readyPillRequested):
+            state = .finishing(outcome: .pasting)
+            return [.resignKeyWindow, .pasteTranscript]
+
+        case (.finishing(.pasting), .pasteSucceeded(let gen)):
             guard gen == generation else { return [] }
             // Text is in — no checkmark dwell. Return to idle and re-arm the
             // hotkey immediately so a press right after drop-in starts a new
@@ -471,7 +479,7 @@ public struct DictationFlowStateMachine: Sendable, Equatable {
             state = .idle
             return [.hideOverlay, .reloadHistory, .resetHotkeyStateMachine, .updateMenuBar(.idle), .showIdlePill]
 
-        case (.finishing(.success), .pasteFailed(let gen, let message)):
+        case (.finishing(.pasting), .pasteFailed(let gen, let message)):
             guard gen == generation else { return [] }
             state = .finishing(outcome: .pasteFailedCopied(message))
             return [.showError(message), .startDisplayDismissTimer(seconds: 5)]
